@@ -274,51 +274,143 @@ function renderKPIs() {
 
 function renderChart() {
   const ctx = document.getElementById('runsChart').getContext('2d');
-  const recent = [...appState.activities].slice(0, 12).reverse();
 
   if (runsChartInstance) {
     runsChartInstance.destroy();
   }
 
-  const labels = recent.map(a => a.date.slice(5));
-  const distances = recent.map(a => Number(((a.distance_m || 0) / 1000).toFixed(2)));
-  const pacesMin = recent.map(a => a.avg_pace_sec_km ? Number((a.avg_pace_sec_km / 60).toFixed(2)) : null);
+  // Build continuous daily timeline for the last 14 days (including rest days)
+  const DAYS_WINDOW = 14;
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+
+  const byDate = {};
+  for (const a of (appState.activities || [])) {
+    if (!a.date) continue;
+    if (!byDate[a.date]) {
+      byDate[a.date] = { distM: 0, durS: 0 };
+    }
+    byDate[a.date].distM += Number(a.distance_m || 0);
+    byDate[a.date].durS += Number(a.duration_s || 0);
+  }
+
+  const labels = [];
+  const distances = [];
+  const pacesMin = [];
+  const paceLabels = [];
+
+  for (let offset = DAYS_WINDOW - 1; offset >= 0; offset--) {
+    const d = new Date(today);
+    d.setDate(today.getDate() - offset);
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const iso = `${yyyy}-${mm}-${dd}`;
+
+    labels.push(`${dd}/${mm}`);
+    const agg = byDate[iso];
+    if (agg && agg.distM > 0) {
+      const km = agg.distM / 1000;
+      distances.push(Number(km.toFixed(2)));
+      if (agg.durS > 0) {
+        const secPerKm = agg.durS / km;
+        pacesMin.push(Number((secPerKm / 60).toFixed(2)));
+        const tot = Math.round(secPerKm);
+        paceLabels.push(`${Math.floor(tot / 60)}:${String(tot % 60).padStart(2, '0')}`);
+      } else {
+        pacesMin.push(null);
+        paceLabels.push('');
+      }
+    } else {
+      distances.push(0);
+      pacesMin.push(null);
+      paceLabels.push('');
+    }
+  }
+
+  const plugins = typeof ChartDataLabels !== 'undefined' ? [ChartDataLabels] : [];
 
   runsChartInstance = new Chart(ctx, {
     type: 'bar',
+    plugins,
     data: {
-      labels: labels.length ? labels : ['Sem dados'],
+      labels,
       datasets: [
         {
           label: 'Distância (km)',
-          data: distances.length ? distances : [0],
-          backgroundColor: 'rgba(56, 189, 248, 0.55)',
+          data: distances,
+          backgroundColor: 'rgba(56, 189, 248, 0.5)',
           borderColor: '#38bdf8',
           borderWidth: 1,
           borderRadius: 6,
           yAxisID: 'y',
+          order: 2,
+          datalabels: {
+            display: context => (context.dataset.data[context.dataIndex] || 0) > 0,
+            anchor: 'end',
+            align: 'end',
+            offset: 2,
+            color: '#7dd3fc',
+            font: { size: 10, weight: '600' },
+            formatter: val => `${Number(val).toFixed(1)} km`,
+          },
         },
         {
           label: 'Pace (min/km)',
-          data: pacesMin.length ? pacesMin : [0],
+          data: pacesMin,
           type: 'line',
           borderColor: '#10b981',
           backgroundColor: '#10b981',
-          tension: 0.3,
+          pointRadius: 4,
+          pointHoverRadius: 6,
+          spanGaps: true,
+          tension: 0.25,
           yAxisID: 'y1',
+          order: 1,
+          datalabels: {
+            display: context => context.dataset.data[context.dataIndex] != null,
+            anchor: 'end',
+            align: 'top',
+            offset: 4,
+            color: '#6ee7b7',
+            backgroundColor: 'rgba(11, 15, 25, 0.75)',
+            borderRadius: 4,
+            padding: { top: 1, bottom: 1, left: 4, right: 4 },
+            font: { size: 10, weight: '600' },
+            formatter: (_val, context) => paceLabels[context.dataIndex] || '',
+          },
         },
       ],
     },
     options: {
       responsive: true,
       maintainAspectRatio: false,
+      layout: {
+        padding: { top: 22 },
+      },
       plugins: {
         legend: { labels: { color: '#94a3b8', font: { size: 11 } } },
+        tooltip: {
+          callbacks: {
+            label: context => {
+              if (context.datasetIndex === 0) {
+                return `Distância: ${Number(context.parsed.y).toFixed(2)} km`;
+              }
+              const pLabel = paceLabels[context.dataIndex];
+              return pLabel ? `Pace: ${pLabel}/km` : '';
+            },
+          },
+        },
       },
       scales: {
-        x: { ticks: { color: '#94a3b8' }, grid: { color: 'rgba(255,255,255,0.04)' } },
+        x: {
+          ticks: { color: '#94a3b8', font: { size: 10 } },
+          grid: { color: 'rgba(255,255,255,0.04)' },
+        },
         y: {
           position: 'left',
+          beginAtZero: true,
+          suggestedMax: Math.max(10, ...distances) * 1.18,
           ticks: { color: '#38bdf8' },
           grid: { color: 'rgba(255,255,255,0.05)' },
           title: { display: true, text: 'km', color: '#38bdf8', font: { size: 10 } },
@@ -326,7 +418,13 @@ function renderChart() {
         y1: {
           position: 'right',
           reverse: true,
-          ticks: { color: '#10b981' },
+          ticks: {
+            color: '#10b981',
+            callback: val => {
+              const totalSec = Math.round(Number(val) * 60);
+              return `${Math.floor(totalSec / 60)}:${String(totalSec % 60).padStart(2, '0')}`;
+            },
+          },
           grid: { drawOnChartArea: false },
           title: { display: true, text: 'min/km', color: '#10b981', font: { size: 10 } },
         },
