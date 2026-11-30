@@ -279,3 +279,43 @@ def test_adjust_synced_workout_updates_in_place_without_duplicates() -> None:
     # Preserves old Garmin IDs so next push cleans them up
     assert same_day[0]["garmin_workout_id"] == "111"
     assert same_day[0]["garmin_schedule_id"] == "222"
+
+
+def test_list_activities_extracts_run_only_pace_from_splits() -> None:
+    from app.database import list_activities, upsert_activities
+
+    upsert_activities(
+        [
+            {
+                "activity_id": "act-rwd-1",
+                "start_time": "2026-11-30 07:00:00",
+                "date": "2026-11-30",
+                "name": "Intervalado Teste",
+                "activity_type": "running",
+                "distance_m": 5000.0,
+                "duration_s": 1800.0,  # overall 6:00/km = 360 s/km
+                "avg_pace_sec_km": 360.0,
+                "raw": {
+                    "splitSummaries": [
+                        {
+                            "splitType": "RWD_RUN",
+                            "distance": 4000.0,
+                            "duration": 1200.0,
+                            "averageSpeed": 3.3333,  # 5:00/km = 300 s/km
+                        },
+                        {
+                            "splitType": "RWD_WALK",
+                            "distance": 1000.0,
+                            "duration": 600.0,
+                            "averageSpeed": 1.6667,
+                        },
+                    ]
+                },
+            }
+        ]
+    )
+
+    acts = list_activities(limit=5)
+    assert len(acts) == 1
+    assert abs(acts[0]["avg_pace_sec_km"] - 360.0) < 0.1
+    assert abs(acts[0]["run_pace_sec_km"] - 300.0) < 0.1

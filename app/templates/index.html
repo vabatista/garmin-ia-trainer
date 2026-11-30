@@ -126,11 +126,16 @@
 
       <!-- Performance Chart -->
       <div class="bg-surface border border-border rounded-2xl p-4 sm:p-5">
-        <div class="flex items-center justify-between mb-3">
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
           <div>
-            <h2 class="text-sm font-semibold text-white">Evolução das Corridas (Distância & Pace)</h2>
-            <p class="text-xs text-slate-400">Últimas sessões sincronizadas do Garmin Connect</p>
+            <h2 class="text-sm font-semibold text-white">Evolução das Corridas (Distância &amp; Pace)</h2>
+            <p class="text-xs text-slate-400">Últimos 14 dias sincronizados do Garmin Connect</p>
           </div>
+          <label class="inline-flex items-center gap-2 cursor-pointer select-none bg-card border border-border rounded-xl px-3 py-1.5">
+            <span class="text-[11px] text-slate-300">Pace apenas corrida</span>
+            <input id="toggle-run-only-pace" type="checkbox" class="sr-only peer" onchange="togglePaceMode(this.checked)" />
+            <div class="w-8 h-4 bg-slate-700 rounded-full peer peer-checked:bg-emerald-500 relative transition-colors after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:after:translate-x-4"></div>
+          </label>
         </div>
         <div class="h-52 relative">
           <canvas id="runsChart"></canvas>

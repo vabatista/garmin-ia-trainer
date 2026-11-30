@@ -214,20 +214,62 @@ def upsert_health_daily(metrics: dict[str, Any]) -> None:
         )
 
 
+def _extract_run_only_metrics(raw_json_str: str | None, fallback_dist: float | None, fallback_dur: float | None, fallback_pace: float | None) -> dict[str, float | None]:
+    """Extract running-only metrics from Garmin splitSummaries (RWD_RUN, falling back to INTERVAL_ACTIVE)."""
+    if raw_json_str:
+        try:
+            raw = json.loads(raw_json_str)
+            summaries = raw.get("splitSummaries") or []
+            for target_type in ("RWD_RUN", "INTERVAL_ACTIVE"):
+                for s in summaries:
+                    if isinstance(s, dict) and s.get("splitType") == target_type:
+                        dist = float(s.get("distance") or 0.0)
+                        dur = float(s.get("duration") or 0.0)
+                        avg_speed = float(s.get("averageSpeed") or 0.0)
+                        pace = (1000.0 / avg_speed) if avg_speed > 0 else ((dur / (dist / 1000.0)) if dist > 10 and dur > 0 else fallback_pace)
+                        if dist > 0 and dur > 0:
+                            return {
+                                "run_distance_m": dist,
+                                "run_duration_s": dur,
+                                "run_pace_sec_km": pace,
+                            }
+        except Exception:
+            pass
+
+    return {
+        "run_distance_m": fallback_dist,
+        "run_duration_s": fallback_dur,
+        "run_pace_sec_km": fallback_pace,
+    }
+
+
 def list_activities(limit: int = 30) -> list[dict[str, Any]]:
     with get_conn() as conn:
         rows = conn.execute(
             """
             SELECT activity_id, start_time, date, name, activity_type,
                    distance_m, duration_s, avg_hr, max_hr, avg_pace_sec_km,
-                   avg_cadence, elevation_gain, aerobic_te, anaerobic_te
+                   avg_cadence, elevation_gain, aerobic_te, anaerobic_te, raw_json
             FROM activities
             ORDER BY start_time DESC
             LIMIT ?
             """,
             (limit,),
         ).fetchall()
-        return [dict(r) for r in rows]
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            raw_str = d.pop("raw_json", None)
+            d.update(
+                _extract_run_only_metrics(
+                    raw_str,
+                    d.get("distance_m"),
+                    d.get("duration_s"),
+                    d.get("avg_pace_sec_km"),
+                )
+            )
+            result.append(d)
+        return result
 
 
 def list_health_daily(limit: int = 14) -> list[dict[str, Any]]:

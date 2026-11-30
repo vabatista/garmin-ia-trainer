@@ -12,6 +12,7 @@ let appState = {
 
 let runsChartInstance = null;
 let plannedViewMode = localStorage.getItem('plannedViewMode') || 'calendar';
+let paceOnlyRunMode = localStorage.getItem('paceOnlyRunMode') === 'true';
 let calendarCursor = new Date();
 let draggedWorkoutId = null;
 
@@ -20,9 +21,19 @@ let draggedWorkoutId = null;
 // ============================================================================
 
 document.addEventListener('DOMContentLoaded', () => {
+  const paceToggle = document.getElementById('toggle-run-only-pace');
+  if (paceToggle) paceToggle.checked = paceOnlyRunMode;
   lucide.createIcons();
   loadState();
 });
+
+function togglePaceMode(enabled) {
+  paceOnlyRunMode = Boolean(enabled);
+  localStorage.setItem('paceOnlyRunMode', String(paceOnlyRunMode));
+  renderChart();
+  renderActivities();
+  lucide.createIcons();
+}
 
 async function api(url, options = {}) {
   const res = await fetch(url, {
@@ -288,10 +299,17 @@ function renderChart() {
   for (const a of (appState.activities || [])) {
     if (!a.date) continue;
     if (!byDate[a.date]) {
-      byDate[a.date] = { distM: 0, durS: 0 };
+      byDate[a.date] = { distM: 0, durS: 0, paceDistM: 0, paceDurS: 0 };
     }
     byDate[a.date].distM += Number(a.distance_m || 0);
     byDate[a.date].durS += Number(a.duration_s || 0);
+    if (paceOnlyRunMode) {
+      byDate[a.date].paceDistM += Number(a.run_distance_m ?? a.distance_m ?? 0);
+      byDate[a.date].paceDurS += Number(a.run_duration_s ?? a.duration_s ?? 0);
+    } else {
+      byDate[a.date].paceDistM += Number(a.distance_m || 0);
+      byDate[a.date].paceDurS += Number(a.duration_s || 0);
+    }
   }
 
   const labels = [];
@@ -312,8 +330,9 @@ function renderChart() {
     if (agg && agg.distM > 0) {
       const km = agg.distM / 1000;
       distances.push(Number(km.toFixed(2)));
-      if (agg.durS > 0) {
-        const secPerKm = agg.durS / km;
+      const paceKm = agg.paceDistM / 1000;
+      if (agg.paceDurS > 0 && paceKm > 0) {
+        const secPerKm = agg.paceDurS / paceKm;
         pacesMin.push(Number((secPerKm / 60).toFixed(2)));
         const tot = Math.round(secPerKm);
         paceLabels.push(`${Math.floor(tot / 60)}:${String(tot % 60).padStart(2, '0')}`);
@@ -859,7 +878,11 @@ function renderActivities() {
   container.innerHTML = acts.slice(0, 12).map(a => {
     const distKm = ((a.distance_m || 0) / 1000).toFixed(2);
     const durMin = Math.round((a.duration_s || 0) / 60);
-    const pace = formatPace(a.avg_pace_sec_km);
+    const rawPace = paceOnlyRunMode ? (a.run_pace_sec_km || a.avg_pace_sec_km) : a.avg_pace_sec_km;
+    const pace = formatPace(rawPace);
+    const paceSuffix = (paceOnlyRunMode && a.run_pace_sec_km && Math.abs(a.run_pace_sec_km - (a.avg_pace_sec_km || 0)) > 1)
+      ? ' (corrida)'
+      : '';
     return `
       <div class="bg-card border border-border rounded-xl p-3 flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -870,7 +893,7 @@ function renderActivities() {
           <div class="flex flex-wrap gap-3 text-xs text-slate-400 mt-1">
             <span class="text-sky-300 font-medium">${distKm} km</span>
             <span>${durMin} min</span>
-            <span class="text-emerald-300 font-medium">${pace}</span>
+            <span class="text-emerald-300 font-medium">${pace}${paceSuffix}</span>
             <span>FC: ${a.avg_hr ? Math.round(a.avg_hr) : '--'} bpm</span>
             <span>TE: ${a.aerobic_te ? a.aerobic_te.toFixed(1) : '--'}</span>
           </div>
