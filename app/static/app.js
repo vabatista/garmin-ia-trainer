@@ -523,6 +523,13 @@ function renderWorkoutStepsHTML(steps) {
   `;
 }
 
+function formatDateBR(isoDate) {
+  if (!isoDate || typeof isoDate !== 'string') return '';
+  const parts = isoDate.slice(0, 10).split('-');
+  if (parts.length !== 3) return isoDate;
+  return `${parts[2]}/${parts[1]}/${parts[0]}`;
+}
+
 function setPlannedViewMode(mode) {
   plannedViewMode = mode;
   localStorage.setItem('plannedViewMode', mode);
@@ -598,7 +605,7 @@ function renderPlannedWorkouts() {
         <div class="flex flex-wrap items-start justify-between gap-2">
           <div>
             <div class="flex items-center gap-2 flex-wrap">
-              <span class="text-xs font-mono px-2 py-0.5 rounded bg-bg border border-border text-sky-300">${w.date}</span>
+              <span class="text-xs font-mono px-2 py-0.5 rounded bg-bg border border-border text-sky-300">${formatDateBR(w.date)}</span>
               <h3 class="text-sm font-semibold text-white">${escapeHtml(w.name)}</h3>
               ${badge}
             </div>
