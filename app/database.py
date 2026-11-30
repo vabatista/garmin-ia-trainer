@@ -247,40 +247,81 @@ def list_health_daily(limit: int = 14) -> list[dict[str, Any]]:
 
 
 def save_planned_workouts(workouts: list[dict[str, Any]], status: str = "draft") -> list[dict[str, Any]]:
-    """Save proposed workouts, replacing any unsynced draft on the same date."""
+    """Save proposed workouts, updating/replacing any existing workout on the same date to avoid duplicates."""
     now = datetime.utcnow().isoformat()
     saved: list[dict[str, Any]] = []
     with get_conn() as conn:
         for w in workouts:
-            # Remove older unsynced drafts on the exact same date to keep calendar tidy
-            conn.execute(
-                "DELETE FROM planned_workouts WHERE date = ? AND status = 'draft'",
+            existing_rows = conn.execute(
+                "SELECT * FROM planned_workouts WHERE date = ? ORDER BY id ASC",
                 (w["date"],),
-            )
-            cur = conn.execute(
-                """
-                INSERT INTO planned_workouts (
-                    date, name, workout_type, rationale, control_summary,
-                    estimated_duration_min, estimated_distance_km, steps_json,
-                    status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    w["date"],
-                    w["name"],
-                    w["workout_type"],
-                    w["rationale"],
-                    w["control_summary"],
-                    w["estimated_duration_min"],
-                    w["estimated_distance_km"],
-                    json.dumps(w["steps"]),
-                    status,
-                    now,
-                    now,
-                ),
-            )
-            row = conn.execute("SELECT * FROM planned_workouts WHERE id = ?", (cur.lastrowid,)).fetchone()
-            saved.append(_hydrate_planned_row(row))
+            ).fetchall()
+
+            if existing_rows:
+                # Prefer keeping the first synced row (if any) so its Garmin IDs are cleaned up on next push
+                synced_rows = [r for r in existing_rows if r["status"] == "synced"]
+                target_row = synced_rows[0] if synced_rows else existing_rows[0]
+                target_id = target_row["id"]
+
+                # Remove any other duplicate rows on this date
+                for r in existing_rows:
+                    if r["id"] != target_id:
+                        conn.execute("DELETE FROM planned_workouts WHERE id = ?", (r["id"],))
+
+                conn.execute(
+                    """
+                    UPDATE planned_workouts
+                    SET name = ?,
+                        workout_type = ?,
+                        rationale = ?,
+                        control_summary = ?,
+                        estimated_duration_min = ?,
+                        estimated_distance_km = ?,
+                        steps_json = ?,
+                        status = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        w["name"],
+                        w["workout_type"],
+                        w["rationale"],
+                        w["control_summary"],
+                        w["estimated_duration_min"],
+                        w["estimated_distance_km"],
+                        json.dumps(w["steps"]),
+                        status,
+                        now,
+                        target_id,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM planned_workouts WHERE id = ?", (target_id,)).fetchone()
+                saved.append(_hydrate_planned_row(row))
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO planned_workouts (
+                        date, name, workout_type, rationale, control_summary,
+                        estimated_duration_min, estimated_distance_km, steps_json,
+                        status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        w["date"],
+                        w["name"],
+                        w["workout_type"],
+                        w["rationale"],
+                        w["control_summary"],
+                        w["estimated_duration_min"],
+                        w["estimated_distance_km"],
+                        json.dumps(w["steps"]),
+                        status,
+                        now,
+                        now,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM planned_workouts WHERE id = ?", (cur.lastrowid,)).fetchone()
+                saved.append(_hydrate_planned_row(row))
     return saved
 
 

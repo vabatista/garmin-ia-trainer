@@ -8,6 +8,7 @@ from garminconnect import Garmin
 
 from app.config import settings
 from app.database import (
+    delete_planned_workout,
     get_synced_workouts_on_date,
     list_planned_workouts,
     mark_workout_synced,
@@ -293,6 +294,23 @@ class GarminService:
 
         return metrics
 
+    def _cleanup_garmin_workout(self, client: Garmin, garmin_schedule_id: str | None, garmin_workout_id: str | None) -> None:
+        """Unschedule and delete a workout from Garmin Connect, ignoring 404 if already removed."""
+        if garmin_schedule_id:
+            try:
+                client.unschedule_workout(garmin_schedule_id)
+            except Exception as exc:
+                msg = str(exc)
+                if "404" not in msg and "No workout found" not in msg and "NotFoundException" not in msg:
+                    logger.warning("Falha ao desagendar treino antigo %s: %s", garmin_schedule_id, exc)
+        if garmin_workout_id:
+            try:
+                client.delete_workout(garmin_workout_id)
+            except Exception as exc:
+                msg = str(exc)
+                if "404" not in msg and "NotFoundException" not in msg:
+                    logger.warning("Falha ao remover treino antigo %s: %s", garmin_workout_id, exc)
+
     def push_and_schedule_workout(self, workout_row: dict[str, Any]) -> dict[str, Any]:
         """Compile a planned workout, replace any old synced workout on that date, upload & schedule."""
         client = self._require_client()
@@ -308,19 +326,23 @@ class GarminService:
             steps=workout_row["steps"],
         )
 
-        # Clean up previous synced workouts on the same date to avoid duplicates on the watch
+        # Clean up previous Garmin IDs if this workout row replaced a previously synced workout
+        if workout_row.get("garmin_schedule_id") or workout_row.get("garmin_workout_id"):
+            self._cleanup_garmin_workout(
+                client,
+                workout_row.get("garmin_schedule_id"),
+                workout_row.get("garmin_workout_id"),
+            )
+
+        # Clean up any other synced workouts on the same date in local DB & Garmin
         old_synced = get_synced_workouts_on_date(dsl.date, exclude_id=workout_row["id"])
         for old in old_synced:
-            if old.get("garmin_schedule_id"):
-                try:
-                    client.unschedule_workout(old["garmin_schedule_id"])
-                except Exception as exc:
-                    logger.warning("Falha ao desagendar treino antigo %s: %s", old["garmin_schedule_id"], exc)
-            if old.get("garmin_workout_id"):
-                try:
-                    client.delete_workout(old["garmin_workout_id"])
-                except Exception as exc:
-                    logger.warning("Falha ao remover treino antigo %s: %s", old["garmin_workout_id"], exc)
+            self._cleanup_garmin_workout(
+                client,
+                old.get("garmin_schedule_id"),
+                old.get("garmin_workout_id"),
+            )
+            delete_planned_workout(old["id"])
 
         payload = compile_workout_to_garmin_dict(dsl)
         uploaded = client.upload_workout(payload)

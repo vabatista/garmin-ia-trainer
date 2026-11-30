@@ -231,3 +231,51 @@ def test_gemini_api_key_saved_in_local_db(monkeypatch) -> None:
                 set_setting("gemini_api_key", prev_db_key)
             else:
                 delete_setting("gemini_api_key")
+
+
+def test_adjust_synced_workout_updates_in_place_without_duplicates() -> None:
+    from app.database import list_planned_workouts
+
+    initial = save_planned_workouts(
+        [
+            {
+                "date": "2026-12-15",
+                "name": "Treino Original",
+                "workout_type": "easy",
+                "rationale": "Original",
+                "control_summary": "FC Z2",
+                "estimated_duration_min": 30,
+                "estimated_distance_km": 5.0,
+                "steps": [],
+            }
+        ],
+        status="draft",
+    )
+    wid = initial[0]["id"]
+    mark_workout_synced(wid, garmin_workout_id="111", garmin_schedule_id="222")
+
+    # Gemini proposes an adjustment for the same date
+    adjusted = save_planned_workouts(
+        [
+            {
+                "date": "2026-12-15",
+                "name": "Treino Ajustado",
+                "workout_type": "tempo",
+                "rationale": "Ajustado pelo Gemini",
+                "control_summary": "Pace",
+                "estimated_duration_min": 40,
+                "estimated_distance_km": 7.0,
+                "steps": [],
+            }
+        ],
+        status="draft",
+    )
+
+    same_day = [w for w in list_planned_workouts() if w["date"] == "2026-12-15"]
+    assert len(same_day) == 1
+    assert adjusted[0]["id"] == wid
+    assert same_day[0]["name"] == "Treino Ajustado"
+    assert same_day[0]["status"] == "draft"
+    # Preserves old Garmin IDs so next push cleans them up
+    assert same_day[0]["garmin_workout_id"] == "111"
+    assert same_day[0]["garmin_schedule_id"] == "222"
