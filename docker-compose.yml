@@ -1,0 +1,15 @@
+services:
+  coach:
+    build: .
+    container_name: garmin-ai-coach
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - DATA_DIR=/app/data
+      - APP_HOST=0.0.0.0
+      - APP_PORT=8000
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped

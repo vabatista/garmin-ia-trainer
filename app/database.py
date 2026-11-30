@@ -1,0 +1,445 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime
+from typing import Any, Iterator
+
+from app.config import settings
+from app.schemas import AthleteProfile
+
+
+@contextmanager
+def get_conn() -> Iterator[sqlite3.Connection]:
+    """Open a SQLite connection with row_factory enabled."""
+    conn = sqlite3.connect(settings.db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    """Create database tables if they do not exist."""
+    with get_conn() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS athlete_profile (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                data_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS activities (
+                activity_id TEXT PRIMARY KEY,
+                start_time TEXT NOT NULL,
+                date TEXT NOT NULL,
+                name TEXT,
+                activity_type TEXT,
+                distance_m REAL,
+                duration_s REAL,
+                avg_hr REAL,
+                max_hr REAL,
+                avg_pace_sec_km REAL,
+                avg_cadence REAL,
+                elevation_gain REAL,
+                aerobic_te REAL,
+                anaerobic_te REAL,
+                raw_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS health_daily (
+                date TEXT PRIMARY KEY,
+                sleep_seconds REAL,
+                sleep_score REAL,
+                hrv_last_night REAL,
+                hrv_status TEXT,
+                resting_hr REAL,
+                body_battery_high REAL,
+                body_battery_low REAL,
+                training_readiness REAL,
+                vo2_max REAL,
+                raw_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS planned_workouts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date TEXT NOT NULL,
+                name TEXT NOT NULL,
+                workout_type TEXT NOT NULL,
+                rationale TEXT NOT NULL,
+                control_summary TEXT NOT NULL,
+                estimated_duration_min INTEGER NOT NULL,
+                estimated_distance_km REAL NOT NULL,
+                steps_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'draft',
+                garmin_workout_id TEXT,
+                garmin_schedule_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                proposed_workout_ids_json TEXT,
+                model_used TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+
+        # Ensure default profile exists
+        row = conn.execute("SELECT id FROM athlete_profile WHERE id = 1").fetchone()
+        if not row:
+            now = datetime.utcnow().isoformat()
+            conn.execute(
+                "INSERT INTO athlete_profile (id, data_json, updated_at) VALUES (1, ?, ?)",
+                (AthleteProfile().model_dump_json(), now),
+            )
+
+
+def get_profile() -> AthleteProfile:
+    with get_conn() as conn:
+        row = conn.execute("SELECT data_json FROM athlete_profile WHERE id = 1").fetchone()
+        if not row:
+            return AthleteProfile()
+        return AthleteProfile.model_validate_json(row["data_json"])
+
+
+def save_profile(profile: AthleteProfile) -> AthleteProfile:
+    now = datetime.utcnow().isoformat()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO athlete_profile (id, data_json, updated_at)
+            VALUES (1, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at
+            """,
+            (profile.model_dump_json(), now),
+        )
+    return profile
+
+
+def upsert_activities(items: list[dict[str, Any]]) -> int:
+    count = 0
+    with get_conn() as conn:
+        for act in items:
+            conn.execute(
+                """
+                INSERT INTO activities (
+                    activity_id, start_time, date, name, activity_type,
+                    distance_m, duration_s, avg_hr, max_hr, avg_pace_sec_km,
+                    avg_cadence, elevation_gain, aerobic_te, anaerobic_te, raw_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(activity_id) DO UPDATE SET
+                    name = excluded.name,
+                    distance_m = excluded.distance_m,
+                    duration_s = excluded.duration_s,
+                    avg_hr = excluded.avg_hr,
+                    max_hr = excluded.max_hr,
+                    avg_pace_sec_km = excluded.avg_pace_sec_km,
+                    avg_cadence = excluded.avg_cadence,
+                    elevation_gain = excluded.elevation_gain,
+                    aerobic_te = excluded.aerobic_te,
+                    anaerobic_te = excluded.anaerobic_te,
+                    raw_json = excluded.raw_json
+                """,
+                (
+                    str(act["activity_id"]),
+                    act["start_time"],
+                    act["date"],
+                    act.get("name"),
+                    act.get("activity_type"),
+                    act.get("distance_m"),
+                    act.get("duration_s"),
+                    act.get("avg_hr"),
+                    act.get("max_hr"),
+                    act.get("avg_pace_sec_km"),
+                    act.get("avg_cadence"),
+                    act.get("elevation_gain"),
+                    act.get("aerobic_te"),
+                    act.get("anaerobic_te"),
+                    json.dumps(act.get("raw", {})),
+                ),
+            )
+            count += 1
+    return count
+
+
+def upsert_health_daily(metrics: dict[str, Any]) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO health_daily (
+                date, sleep_seconds, sleep_score, hrv_last_night, hrv_status,
+                resting_hr, body_battery_high, body_battery_low,
+                training_readiness, vo2_max, raw_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(date) DO UPDATE SET
+                sleep_seconds = COALESCE(excluded.sleep_seconds, sleep_seconds),
+                sleep_score = COALESCE(excluded.sleep_score, sleep_score),
+                hrv_last_night = COALESCE(excluded.hrv_last_night, hrv_last_night),
+                hrv_status = COALESCE(excluded.hrv_status, hrv_status),
+                resting_hr = COALESCE(excluded.resting_hr, resting_hr),
+                body_battery_high = COALESCE(excluded.body_battery_high, body_battery_high),
+                body_battery_low = COALESCE(excluded.body_battery_low, body_battery_low),
+                training_readiness = COALESCE(excluded.training_readiness, training_readiness),
+                vo2_max = COALESCE(excluded.vo2_max, vo2_max),
+                raw_json = excluded.raw_json
+            """,
+            (
+                metrics["date"],
+                metrics.get("sleep_seconds"),
+                metrics.get("sleep_score"),
+                metrics.get("hrv_last_night"),
+                metrics.get("hrv_status"),
+                metrics.get("resting_hr"),
+                metrics.get("body_battery_high"),
+                metrics.get("body_battery_low"),
+                metrics.get("training_readiness"),
+                metrics.get("vo2_max"),
+                json.dumps(metrics.get("raw", {})),
+            ),
+        )
+
+
+def list_activities(limit: int = 30) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT activity_id, start_time, date, name, activity_type,
+                   distance_m, duration_s, avg_hr, max_hr, avg_pace_sec_km,
+                   avg_cadence, elevation_gain, aerobic_te, anaerobic_te
+            FROM activities
+            ORDER BY start_time DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def list_health_daily(limit: int = 14) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT date, sleep_seconds, sleep_score, hrv_last_night, hrv_status,
+                   resting_hr, body_battery_high, body_battery_low,
+                   training_readiness, vo2_max
+            FROM health_daily
+            ORDER BY date DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def save_planned_workouts(workouts: list[dict[str, Any]], status: str = "draft") -> list[dict[str, Any]]:
+    """Save proposed workouts, replacing any unsynced draft on the same date."""
+    now = datetime.utcnow().isoformat()
+    saved: list[dict[str, Any]] = []
+    with get_conn() as conn:
+        for w in workouts:
+            # Remove older unsynced drafts on the exact same date to keep calendar tidy
+            conn.execute(
+                "DELETE FROM planned_workouts WHERE date = ? AND status = 'draft'",
+                (w["date"],),
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO planned_workouts (
+                    date, name, workout_type, rationale, control_summary,
+                    estimated_duration_min, estimated_distance_km, steps_json,
+                    status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    w["date"],
+                    w["name"],
+                    w["workout_type"],
+                    w["rationale"],
+                    w["control_summary"],
+                    w["estimated_duration_min"],
+                    w["estimated_distance_km"],
+                    json.dumps(w["steps"]),
+                    status,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM planned_workouts WHERE id = ?", (cur.lastrowid,)).fetchone()
+            saved.append(_hydrate_planned_row(row))
+    return saved
+
+
+def _hydrate_planned_row(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["steps"] = json.loads(d.pop("steps_json"))
+    return d
+
+
+def list_planned_workouts() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM planned_workouts ORDER BY date ASC, id ASC"
+        ).fetchall()
+        return [_hydrate_planned_row(r) for r in rows]
+
+
+def get_planned_workout(workout_id: int) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM planned_workouts WHERE id = ?", (workout_id,)).fetchone()
+        return _hydrate_planned_row(row) if row else None
+
+
+def get_synced_workouts_on_date(date_str: str, exclude_id: int | None = None) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        if exclude_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM planned_workouts WHERE date = ? AND status = 'synced' AND id != ?",
+                (date_str, exclude_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM planned_workouts WHERE date = ? AND status = 'synced'",
+                (date_str,),
+            ).fetchall()
+        return [_hydrate_planned_row(r) for r in rows]
+
+
+def mark_workout_synced(workout_id: int, garmin_workout_id: str, garmin_schedule_id: str | None) -> None:
+    now = datetime.utcnow().isoformat()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE planned_workouts
+            SET status = 'synced',
+                garmin_workout_id = ?,
+                garmin_schedule_id = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (garmin_workout_id, garmin_schedule_id, now, workout_id),
+        )
+
+
+def delete_planned_workout(workout_id: int) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM planned_workouts WHERE id = ?", (workout_id,))
+
+
+def update_planned_workout_date(
+    workout_id: int,
+    new_date: str,
+    garmin_schedule_id: str | None = None,
+    keep_existing_schedule_id: bool = True,
+) -> None:
+    now = datetime.utcnow().isoformat()
+    with get_conn() as conn:
+        if keep_existing_schedule_id:
+            conn.execute(
+                "UPDATE planned_workouts SET date = ?, updated_at = ? WHERE id = ?",
+                (new_date, now, workout_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE planned_workouts
+                SET date = ?, garmin_schedule_id = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_date, garmin_schedule_id, now, workout_id),
+            )
+
+
+def add_chat_message(
+    role: str,
+    content: str,
+    proposed_workout_ids: list[int] | None = None,
+    model_used: str | None = None,
+) -> dict[str, Any]:
+    now = datetime.utcnow().isoformat()
+    ids_json = json.dumps(proposed_workout_ids or [])
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO chat_messages (role, content, proposed_workout_ids_json, model_used, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (role, content, ids_json, model_used, now),
+        )
+        row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (cur.lastrowid,)).fetchone()
+        d = dict(row)
+        d["proposed_workout_ids"] = json.loads(d.pop("proposed_workout_ids_json") or "[]")
+        return d
+
+
+def list_chat_messages(limit: int = 40) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM chat_messages ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        result = []
+        for r in reversed(rows):
+            d = dict(r)
+            d["proposed_workout_ids"] = json.loads(d.pop("proposed_workout_ids_json") or "[]")
+            result.append(d)
+        return result
+
+
+def clear_chat_messages() -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM chat_messages")
+
+
+def get_setting(key: str) -> str | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row else None
+
+
+def set_setting(key: str, value: str) -> None:
+    now = datetime.utcnow().isoformat()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (key, value, now),
+        )
+
+
+def delete_setting(key: str) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM app_settings WHERE key = ?", (key,))
+
+
+def get_effective_gemini_api_key() -> str:
+    """Return Gemini API key from local SQLite DB, falling back to .env if not set in DB."""
+    db_key = get_setting("gemini_api_key")
+    if db_key and db_key.strip():
+        return db_key.strip()
+    return (settings.gemini_api_key or "").strip()
+
+
+def mask_api_key(key: str) -> str:
+    if not key:
+        return ""
+    if len(key) <= 10:
+        return "•" * len(key)
+    return f"{key[:5]}••••••{key[-5:]}"

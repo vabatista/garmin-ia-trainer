@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="pt-BR" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Garmin AI Running Coach</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            bg: '#0b0f19',
+            surface: '#111827',
+            card: '#1a2234',
+            border: '#273248',
+            accent: '#38bdf8',
+            garmin: '#007cc3',
+            emerald: '#10b981',
+          }
+        }
+      }
+    }
+  </script>
+</head>
+<body class="bg-bg text-slate-100 min-h-screen flex flex-col antialiased">
+
+  <!-- Top Navbar -->
+  <header class="border-b border-border bg-surface/90 backdrop-blur sticky top-0 z-30">
+    <div class="max-w-[1600px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-sky-500 to-blue-600 flex items-center justify-center shadow-lg shadow-sky-500/20">
+          <i data-lucide="activity" class="w-5 h-5 text-white"></i>
+        </div>
+        <div>
+          <h1 class="font-bold text-base sm:text-lg leading-tight tracking-tight">Garmin AI Running Coach</h1>
+          <p class="text-xs text-slate-400 hidden sm:block">Treinamento adaptativo autônomo com Gemini + Garmin Connect</p>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2 sm:gap-3">
+        <div id="garmin-status-badge" class="flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium bg-card border border-border text-slate-300">
+          <span id="garmin-status-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+          <span id="garmin-status-text">Garmin desconectado</span>
+        </div>
+
+        <button id="btn-sync-garmin" onclick="syncFromGarmin()" class="hidden items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-sky-600 hover:bg-sky-500 text-white transition cursor-pointer">
+          <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+          <span>Sincronizar</span>
+        </button>
+
+        <button id="btn-open-garmin" onclick="openGarminModal()" class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-card hover:bg-slate-800 border border-border text-slate-200 transition cursor-pointer">
+          <i data-lucide="watch" class="w-3.5 h-3.5 text-sky-400"></i>
+          <span id="btn-open-garmin-label">Conectar Garmin</span>
+        </button>
+
+        <button onclick="openProfileModal()" class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-card hover:bg-slate-800 border border-border text-slate-200 transition cursor-pointer">
+          <i data-lucide="settings" class="w-3.5 h-3.5 text-emerald-400"></i>
+          <span class="hidden sm:inline">Configurações</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Toast Banner -->
+  <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-sm"></div>
+
+  <!-- Main Workspace -->
+  <main class="flex-1 max-w-[1600px] w-full mx-auto p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
+
+    <!-- Left/Center Dashboard & Calendar (7 cols on lg, 8 on xl) -->
+    <section class="lg:col-span-7 xl:col-span-8 flex flex-col gap-6">
+
+      <!-- Readiness & Volume KPI Cards -->
+      <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+        <div class="bg-card border border-border rounded-xl p-3.5">
+          <div class="flex items-center justify-between text-xs text-slate-400 mb-1">
+            <span>Volume (7d)</span>
+            <i data-lucide="footprints" class="w-3.5 h-3.5 text-sky-400"></i>
+          </div>
+          <div id="kpi-volume" class="text-xl font-bold text-white">-- km</div>
+          <div id="kpi-runs-count" class="text-[11px] text-slate-400 mt-0.5">0 corridas</div>
+        </div>
+
+        <div class="bg-card border border-border rounded-xl p-3.5">
+          <div class="flex items-center justify-between text-xs text-slate-400 mb-1">
+            <span>Sono</span>
+            <i data-lucide="moon" class="w-3.5 h-3.5 text-indigo-400"></i>
+          </div>
+          <div id="kpi-sleep" class="text-xl font-bold text-white">--</div>
+          <div id="kpi-sleep-score" class="text-[11px] text-slate-400 mt-0.5">Score: --</div>
+        </div>
+
+        <div class="bg-card border border-border rounded-xl p-3.5">
+          <div class="flex items-center justify-between text-xs text-slate-400 mb-1">
+            <span>VFC / HRV</span>
+            <i data-lucide="heart-pulse" class="w-3.5 h-3.5 text-emerald-400"></i>
+          </div>
+          <div id="kpi-hrv" class="text-xl font-bold text-white">--</div>
+          <div id="kpi-hrv-status" class="text-[11px] text-slate-400 mt-0.5">Status: --</div>
+        </div>
+
+        <div class="bg-card border border-border rounded-xl p-3.5">
+          <div class="flex items-center justify-between text-xs text-slate-400 mb-1">
+            <span>Body Battery</span>
+            <i data-lucide="battery-charging" class="w-3.5 h-3.5 text-amber-400"></i>
+          </div>
+          <div id="kpi-bb" class="text-xl font-bold text-white">--</div>
+          <div id="kpi-rhr" class="text-[11px] text-slate-400 mt-0.5">FC Rep: --</div>
+        </div>
+
+        <div class="bg-card border border-border rounded-xl p-3.5 col-span-2 sm:col-span-1">
+          <div class="flex items-center justify-between text-xs text-slate-400 mb-1">
+            <span>Readiness</span>
+            <i data-lucide="gauge" class="w-3.5 h-3.5 text-rose-400"></i>
+          </div>
+          <div id="kpi-readiness" class="text-xl font-bold text-white">--</div>
+          <div class="text-[11px] text-slate-400 mt-0.5">Prontidão Garmin</div>
+        </div>
+      </div>
+
+      <!-- Performance Chart -->
+      <div class="bg-surface border border-border rounded-2xl p-4 sm:p-5">
+        <div class="flex items-center justify-between mb-3">
+          <div>
+            <h2 class="text-sm font-semibold text-white">Evolução das Corridas (Distância & Pace)</h2>
+            <p class="text-xs text-slate-400">Últimas sessões sincronizadas do Garmin Connect</p>
+          </div>
+        </div>
+        <div class="h-52 relative">
+          <canvas id="runsChart"></canvas>
+        </div>
+      </div>
+
+      <!-- Planned Workouts & Garmin Calendar Sync -->
+      <div class="bg-surface border border-border rounded-2xl p-4 sm:p-5">
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div>
+            <h2 class="text-sm font-semibold text-white flex items-center gap-2">
+              <i data-lucide="calendar-days" class="w-4 h-4 text-sky-400"></i>
+              Calendário de Treinos Prescritos pela IA
+            </h2>
+            <p class="text-xs text-slate-400">O Gemini define os blocos e escolhe Pace ou FC automaticamente</p>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <!-- Toggle Lista / Calendário -->
+            <div class="inline-flex rounded-xl bg-bg border border-border p-0.5">
+              <button id="btn-view-list" onclick="setPlannedViewMode('list')" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer">
+                <i data-lucide="list" class="w-3.5 h-3.5"></i>
+                <span>Lista</span>
+              </button>
+              <button id="btn-view-calendar" onclick="setPlannedViewMode('calendar')" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer">
+                <i data-lucide="calendar" class="w-3.5 h-3.5"></i>
+                <span>Calendário</span>
+              </button>
+            </div>
+
+            <button id="btn-sync-all-workouts" onclick="syncAllDrafts()" class="hidden items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/20 transition cursor-pointer">
+              <i data-lucide="send" class="w-3.5 h-3.5"></i>
+              <span>Enviar Pendentes para o Garmin</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Calendar Navigation Bar (visible in calendar mode) -->
+        <div id="calendar-toolbar" class="hidden items-center justify-between gap-2 mb-3 px-1">
+          <div class="flex items-center gap-2">
+            <button onclick="changeCalendarMonth(-1)" class="p-1.5 rounded-lg bg-card hover:bg-slate-800 border border-border text-slate-300 cursor-pointer" title="Mês anterior">
+              <i data-lucide="chevron-left" class="w-4 h-4"></i>
+            </button>
+            <h3 id="calendar-month-label" class="text-sm font-semibold text-white min-w-[140px] text-center capitalize"></h3>
+            <button onclick="changeCalendarMonth(1)" class="p-1.5 rounded-lg bg-card hover:bg-slate-800 border border-border text-slate-300 cursor-pointer" title="Próximo mês">
+              <i data-lucide="chevron-right" class="w-4 h-4"></i>
+            </button>
+            <button onclick="goToTodayMonth()" class="px-2.5 py-1 rounded-lg bg-card hover:bg-slate-800 border border-border text-xs text-sky-300 cursor-pointer">
+              Hoje
+            </button>
+          </div>
+          <span class="text-[11px] text-slate-400 hidden sm:inline">Arraste um treino para outro dia para reagendar</span>
+        </div>
+
+        <div id="planned-workouts-list" class="flex flex-col gap-3">
+          <div class="text-center py-8 text-sm text-slate-400 border border-dashed border-border rounded-xl">
+            Nenhum treino planejado ainda. Peça ao Gemini Coach ao lado para montar sua semana!
+          </div>
+        </div>
+
+        <div id="planned-workouts-calendar" class="hidden"></div>
+      </div>
+
+      <!-- Recent Completed Runs -->
+      <div class="bg-surface border border-border rounded-2xl p-4 sm:p-5">
+        <div class="flex items-center justify-between mb-4">
+          <div>
+            <h2 class="text-sm font-semibold text-white flex items-center gap-2">
+              <i data-lucide="history" class="w-4 h-4 text-emerald-400"></i>
+              Corridas Realizadas (Garmin Connect)
+            </h2>
+            <p class="text-xs text-slate-400">Clique em "Analisar" para o Gemini avaliar seu desempenho</p>
+          </div>
+        </div>
+
+        <div id="activities-list" class="flex flex-col gap-2.5">
+          <div class="text-center py-6 text-sm text-slate-400 border border-dashed border-border rounded-xl">
+            Conecte sua conta Garmin e clique em "Sincronizar" para importar suas corridas.
+          </div>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- Right Column: Gemini AI Coach Chat -->
+    <aside class="lg:col-span-5 xl:col-span-4 flex flex-col bg-surface border border-border rounded-2xl overflow-hidden h-[75vh] lg:h-[calc(100vh-7rem)] lg:sticky lg:top-22">
+      <div class="p-4 border-b border-border flex items-center justify-between bg-card/60">
+        <div class="flex items-center gap-2.5">
+          <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-violet-500 to-sky-500 flex items-center justify-center">
+            <i data-lucide="sparkles" class="w-4 h-4 text-white"></i>
+          </div>
+          <div>
+            <h2 class="text-sm font-semibold text-white">Gemini Coach</h2>
+            <p class="text-[11px] text-slate-400">Fisiologista &amp; Planejador Autônomo</p>
+          </div>
+        </div>
+        <button onclick="clearChat()" title="Limpar conversa" class="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer">
+          <i data-lucide="trash-2" class="w-4 h-4"></i>
+        </button>
+      </div>
+
+      <!-- Quick Prompts -->
+      <div class="px-3 py-2.5 border-b border-border flex flex-wrap gap-1.5 bg-bg/40">
+        <button onclick="sendQuickPrompt('Analise meu histórico e monte os treinos desta semana de acordo com minha disponibilidade.')" class="text-[11px] px-2.5 py-1 rounded-full bg-card hover:bg-slate-800 border border-border text-sky-300 transition cursor-pointer">
+          Montar minha semana
+        </button>
+        <button onclick="sendQuickPrompt('Analise meu último treino realizado e me diga como estou evoluindo.')" class="text-[11px] px-2.5 py-1 rounded-full bg-card hover:bg-slate-800 border border-border text-emerald-300 transition cursor-pointer">
+          Analisar último treino
+        </button>
+        <button onclick="sendQuickPrompt('Estou me sentindo cansado hoje, adapte o próximo treino para algo mais recuperativo.')" class="text-[11px] px-2.5 py-1 rounded-full bg-card hover:bg-slate-800 border border-border text-amber-300 transition cursor-pointer">
+          Estou cansado hoje
+        </button>
+      </div>
+
+      <!-- Chat Messages -->
+      <div id="chat-messages" class="flex-1 overflow-y-auto p-4 flex flex-col gap-3">
+        <div class="bg-card border border-border rounded-xl p-3.5 text-sm text-slate-300 leading-relaxed">
+          Olá! Sou seu treinador de corrida com IA. Conecte seu Garmin para eu ler seu histórico, sono e VFC, ou configure seu objetivo em <strong>Perfil</strong> e me peça para montar sua semana de treinos!
+        </div>
+      </div>
+
+      <!-- Chat Input -->
+      <form id="chat-form" onsubmit="handleChatSubmit(event)" class="p-3 border-t border-border bg-card/50 flex gap-2">
+        <textarea
+          id="chat-input"
+          rows="2"
+          placeholder="Converse com seu treinador (ex: 'Quero correr 10k sub-48 em 3 meses, monte minha semana')..."
+          class="flex-1 bg-bg border border-border rounded-xl px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-sky-500 resize-none"
+          onkeydown="if(event.key==='Enter' && !event.shiftKey){ event.preventDefault(); handleChatSubmit(event); }"
+        ></textarea>
+        <button
+          id="btn-send-chat"
+          type="submit"
+          class="px-4 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-medium text-sm flex items-center justify-center transition cursor-pointer"
+        >
+          <i data-lucide="send" class="w-4 h-4"></i>
+        </button>
+      </form>
+    </aside>
+
+  </main>
+
+  <!-- Garmin Login / MFA Modal -->
+  <div id="garmin-modal" class="hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-surface border border-border rounded-2xl w-full max-w-md p-6 shadow-2xl">
+      <div class="flex items-center justify-between mb-4">
+        <h3 class="text-base font-semibold text-white flex items-center gap-2">
+          <i data-lucide="watch" class="w-5 h-5 text-sky-400"></i>
+          Conexão Garmin Connect
+        </h3>
+        <button onclick="closeGarminModal()" class="text-slate-400 hover:text-white cursor-pointer">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <div id="garmin-modal-error" class="hidden mb-3 p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200 whitespace-pre-wrap"></div>
+
+      <div id="garmin-connected-view" class="hidden flex-col gap-4">
+        <p class="text-sm text-slate-300">
+          Conectado como <strong id="garmin-modal-user" class="text-white">Atleta</strong>. Seus tokens estão salvos localmente em <code class="text-xs bg-card px-1.5 py-0.5 rounded">./data/garmin_tokens</code>.
+        </p>
+        <div class="flex justify-end gap-2">
+          <button onclick="logoutGarmin()" class="px-4 py-2 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 text-sm font-medium cursor-pointer">
+            Desconectar
+          </button>
+          <button onclick="closeGarminModal()" class="px-4 py-2 rounded-xl bg-card hover:bg-slate-800 text-white text-sm font-medium cursor-pointer">
+            Fechar
+          </button>
+        </div>
+      </div>
+
+      <form id="garmin-login-form" onsubmit="handleGarminLogin(event)" class="flex flex-col gap-3">
+        <p class="text-xs text-slate-400">Suas credenciais são usadas apenas localmente para obter o token de sessão do Garmin Connect.</p>
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">E-mail Garmin Connect</label>
+          <input id="garmin-email" type="email" required class="w-full bg-bg border border-border rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-sky-500" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">Senha</label>
+          <input id="garmin-password" type="password" required class="w-full bg-bg border border-border rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-sky-500" />
+        </div>
+        <button id="btn-garmin-login" type="submit" class="mt-2 w-full py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-semibold text-sm cursor-pointer">
+          Conectar
+        </button>
+      </form>
+
+      <form id="garmin-mfa-form" onsubmit="handleGarminMFA(event)" class="hidden flex-col gap-3">
+        <p class="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl p-3">
+          Sua conta Garmin exige verificação em 2 etapas (MFA). Digite o código enviado para seu e-mail ou SMS:
+        </p>
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">Código MFA</label>
+          <input id="garmin-mfa-code" type="text" required placeholder="Ex: 123456" class="w-full bg-bg border border-border rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-sky-500" />
+        </div>
+        <button id="btn-garmin-mfa" type="submit" class="mt-2 w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-sm cursor-pointer">
+          Validar Código
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Athlete Profile & Settings Modal -->
+  <div id="profile-modal" class="hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-surface border border-border rounded-2xl w-full max-w-lg p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
+      <div class="flex items-center justify-between mb-4">
+        <h3 class="text-base font-semibold text-white flex items-center gap-2">
+          <i data-lucide="settings" class="w-5 h-5 text-emerald-400"></i>
+          Configurações &amp; Perfil do Corredor
+        </h3>
+        <button onclick="closeProfileModal()" class="text-slate-400 hover:text-white cursor-pointer">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <form id="profile-form" onsubmit="handleProfileSave(event)" class="flex flex-col gap-3.5">
+        <!-- Gemini API Key Section -->
+        <div class="p-3.5 rounded-xl bg-bg/70 border border-border flex flex-col gap-2">
+          <div class="flex items-center justify-between">
+            <label class="text-xs font-semibold text-sky-300 flex items-center gap-1.5">
+              <i data-lucide="key-round" class="w-3.5 h-3.5"></i>
+              Chave de API do Gemini
+            </label>
+            <span id="gemini-key-status-badge" class="text-[11px] px-2 py-0.5 rounded-full bg-card border border-border text-slate-400">
+              Não configurada
+            </span>
+          </div>
+          <div class="flex gap-2">
+            <input
+              id="prof-gemini-key"
+              type="password"
+              autocomplete="off"
+              placeholder="Cole sua GEMINI_API_KEY aqui (deixe em branco para manter a atual)"
+              class="flex-1 bg-surface border border-border rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
+            />
+            <button
+              type="button"
+              onclick="toggleGeminiKeyVisibility()"
+              title="Mostrar/ocultar chave"
+              class="px-2.5 py-2 rounded-xl bg-card hover:bg-slate-800 border border-border text-slate-300 text-xs cursor-pointer"
+            >
+              <i data-lucide="eye" class="w-3.5 h-3.5"></i>
+            </button>
+            <button
+              id="btn-clear-gemini-key"
+              type="button"
+              onclick="clearGeminiKey()"
+              title="Remover chave salva"
+              class="hidden px-2.5 py-2 rounded-xl bg-rose-600/15 hover:bg-rose-600/25 border border-rose-500/30 text-rose-300 text-xs cursor-pointer"
+            >
+              Limpar
+            </button>
+          </div>
+          <p class="text-[11px] text-slate-400">Salva localmente no banco SQLite (<code class="text-[10px]">./data/coach.db</code>).</p>
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">Nome</label>
+            <input id="prof-name" type="text" required class="w-full bg-bg border border-border rounded-xl px-3 py-2 text-sm text-white" />
+          </div>
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">Nível</label>
+            <select id="prof-level" class="w-full bg-bg border border-border rounded-xl px-3 py-2 text-sm text-white">
+              <option value="iniciante">Iniciante</option>
+              <option value="intermediario">Intermediário</option>
+              <option value="avancado">Avançado</option>
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">Objetivo Principal</label>
+          <input id="prof-goal" type="text" required placeholder="Ex: Meia Maratona sub 1h45 / Correr 10km sem cansar" class="w-full bg-bg border border-border rounded-xl px-3 py-2 text-sm text-white" />
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">Data da Prova Alvo (opcional)</label>
+            <input id="prof-race-date" type="date" class="w-full bg-bg border border-border rounded-xl px-3 py-2 text-sm text-white" />
+          </div>
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">Pace de Limiar (opcional)</label>
+            <input id="prof-threshold-pace" type="text" placeholder="Ex: 4:35" class="w-full bg-bg border border-border rounded-xl px-3 py-2 text-sm text-white" />
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">FC Máxima (bpm)</label>
+            <input id="prof-max-hr" type="number" placeholder="Ex: 190" class="w-full bg-bg border border-border rounded-xl px-3 py-2 text-sm text-white" />
+          </div>
+          <div>
+            <label class="block text-xs text-slate-300 mb-1">FC Repouso (bpm)</label>
+            <input id="prof-rest-hr" type="number" placeholder="Ex: 52" class="w-full bg-bg border border-border rounded-xl px-3 py-2 text-sm text-white" />
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-xs text-slate-300 mb-1.5">Dias Disponíveis para Treinar</label>
+          <div id="prof-days-container" class="flex flex-wrap gap-2">
+            <!-- Populated by JS -->
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">Observações / Dores / Restrições</label>
+          <textarea id="prof-notes" rows="2" placeholder="Ex: Desconforto leve no joelho esquerdo, prefiro longões no domingo." class="w-full bg-bg border border-border rounded-xl px-3 py-2 text-sm text-white"></textarea>
+        </div>
+
+        <div class="flex justify-end gap-2 mt-2">
+          <button type="button" onclick="closeProfileModal()" class="px-4 py-2 rounded-xl bg-card hover:bg-slate-800 text-slate-300 text-sm cursor-pointer">Cancelar</button>
+          <button type="submit" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-sm cursor-pointer">Salvar Perfil</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #273248;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3b4b6b;
+}
+
+.chat-bubble-assistant p + p {
+  margin-top: 0.5rem;
+}
+
+.calendar-drop-active {
+  outline: 2px dashed #38bdf8;
+  outline-offset: -2px;
+  background-color: rgba(56, 189, 248, 0.12) !important;
+}
+
+.dragging-workout {
+  opacity: 0.45;
+  transform: scale(0.98);
+}
