@@ -8,16 +8,19 @@ from garminconnect import Garmin
 
 from app.config import settings
 from app.database import (
+    delete_activities_removed_from_garmin,
     delete_planned_workout,
     get_synced_workouts_on_date,
+    insert_synced_workout,
     list_planned_workouts,
     mark_workout_synced,
     update_planned_workout_date,
+    update_synced_workout_from_garmin,
     upsert_activities,
     upsert_health_daily,
 )
 from app.schemas import PlannedWorkoutDSL
-from app.services.workout_compiler import compile_workout_to_garmin_dict
+from app.services.workout_compiler import compile_workout_to_garmin_dict, parse_garmin_workout_to_dsl_fields
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +130,18 @@ class GarminService:
 
         raw_activities = client.get_activities(0, activity_limit) or []
         parsed_activities: list[dict[str, Any]] = []
+        all_raw_ids: set[str] = set()
+        oldest_raw_date: str | None = None
+
         for act in raw_activities:
+            raw_id = act.get("activityId")
+            if raw_id is not None:
+                all_raw_ids.add(str(raw_id))
+            start_local = str(act.get("startTimeLocal") or act.get("startTimeGMT") or "")
+            act_date = start_local[:10] if len(start_local) >= 10 else date.today().isoformat()
+            if oldest_raw_date is None or act_date < oldest_raw_date:
+                oldest_raw_date = act_date
+
             atype = (act.get("activityType") or {}).get("typeKey", "")
             if "running" not in atype.lower() and "trail" not in atype.lower() and "treadmill" not in atype.lower():
                 continue
@@ -135,12 +149,10 @@ class GarminService:
             dist_m = float(act.get("distance") or 0.0)
             dur_s = float(act.get("duration") or 0.0)
             avg_pace = (dur_s / (dist_m / 1000.0)) if dist_m > 10 and dur_s > 0 else None
-            start_local = str(act.get("startTimeLocal") or act.get("startTimeGMT") or "")
-            act_date = start_local[:10] if len(start_local) >= 10 else date.today().isoformat()
 
             parsed_activities.append(
                 {
-                    "activity_id": act.get("activityId"),
+                    "activity_id": raw_id,
                     "start_time": start_local,
                     "date": act_date,
                     "name": act.get("activityName") or "Corrida",
@@ -159,6 +171,11 @@ class GarminService:
             )
 
         activities_saved = upsert_activities(parsed_activities)
+        activities_deleted = delete_activities_removed_from_garmin(
+            all_raw_ids,
+            oldest_raw_date,
+            full_history_fetched=len(raw_activities) < activity_limit,
+        )
 
         today = date.today()
         health_days_synced = 0
@@ -168,24 +185,42 @@ class GarminService:
             upsert_health_daily(metrics)
             health_days_synced += 1
 
-        schedule_updated = self._sync_scheduled_workouts_from_garmin(client, today)
+        cal_stats = self._sync_calendar_from_garmin(client, today)
 
         return {
             "activities_synced": activities_saved,
+            "activities_deleted": activities_deleted,
             "health_days_synced": health_days_synced,
-            "schedule_updated": schedule_updated,
+            "schedule_updated": cal_stats["updated"],
+            "schedule_deleted": cal_stats["deleted"],
+            "schedule_imported": cal_stats["imported"],
         }
 
     def _sync_scheduled_workouts_from_garmin(self, client: Garmin, today: date) -> int:
-        """Pull scheduled calendar items from Garmin Connect and update local workout dates."""
-        local_synced = [w for w in list_planned_workouts() if w.get("status") == "synced"]
-        if not local_synced:
-            return 0
+        """Backward-compatible wrapper returning updated workout count."""
+        return self._sync_calendar_from_garmin(client, today)["updated"]
 
-        # Collect (year, month) pairs to query: current month, next month, and any month present in local synced workouts
+    @staticmethod
+    def _is_running_sport(sport_key: str | None) -> bool:
+        if not sport_key:
+            return True
+        sk = sport_key.lower()
+        return "running" in sk or "trail" in sk or "treadmill" in sk or "track" in sk
+
+    def _sync_calendar_from_garmin(self, client: Garmin, today: date) -> dict[str, int]:
+        """Two-way calendar sync: update moved/renamed workouts, delete removed ones, and import new ones."""
+        all_planned = list_planned_workouts()
+        local_synced = [w for w in all_planned if w.get("status") == "synced"]
+
+        prev_month_day = today.replace(day=1) - timedelta(days=1)
+        next_month_day = today.replace(day=28) + timedelta(days=5)
+        month_plus_2_day = next_month_day.replace(day=28) + timedelta(days=5)
+
         months_to_query: set[tuple[int, int]] = {
+            (prev_month_day.year, prev_month_day.month),
             (today.year, today.month),
-            ((today.replace(day=28) + timedelta(days=5)).year, (today.replace(day=28) + timedelta(days=5)).month),
+            (next_month_day.year, next_month_day.month),
+            (month_plus_2_day.year, month_plus_2_day.month),
         }
         for w in local_synced:
             try:
@@ -194,12 +229,15 @@ class GarminService:
             except Exception:
                 pass
 
-        by_schedule_id: dict[str, dict[str, str]] = {}
-        by_workout_id: dict[str, list[dict[str, str]]] = {}
+        by_schedule_id: dict[str, dict[str, Any]] = {}
+        by_workout_id: dict[str, list[dict[str, Any]]] = {}
+        calendar_entries: list[dict[str, Any]] = []
+        queried_months_ok: set[tuple[int, int]] = set()
 
-        for yr, mo in months_to_query:
+        for yr, mo in sorted(months_to_query):
             try:
                 cal = client.get_scheduled_workouts(yr, mo) or {}
+                queried_months_ok.add((yr, mo))
                 items = cal.get("calendarItems") or []
                 for item in items:
                     if not isinstance(item, dict):
@@ -211,7 +249,14 @@ class GarminService:
                     wk_id = str(item.get("workoutId") or "")
                     if not item_date:
                         continue
-                    entry = {"date": item_date, "schedule_id": sched_id, "workout_id": wk_id}
+                    entry = {
+                        "date": item_date,
+                        "schedule_id": sched_id,
+                        "workout_id": wk_id,
+                        "title": str(item.get("title") or item.get("workoutName") or "").strip(),
+                        "sport_type": str(item.get("sportTypeKey") or "").strip(),
+                    }
+                    calendar_entries.append(entry)
                     if sched_id:
                         by_schedule_id[sched_id] = entry
                     if wk_id:
@@ -220,6 +265,10 @@ class GarminService:
                 logger.warning("Falha ao consultar calendário Garmin %s-%02d: %s", yr, mo, exc)
 
         updated_count = 0
+        deleted_count = 0
+        imported_count = 0
+        matched_entries: set[tuple[str, str, str]] = set()
+
         for w in local_synced:
             sched_id = str(w.get("garmin_schedule_id") or "")
             wk_id = str(w.get("garmin_workout_id") or "")
@@ -227,21 +276,98 @@ class GarminService:
             match = by_schedule_id.get(sched_id) if sched_id else None
             if not match and wk_id and wk_id in by_workout_id:
                 # Garmin mobile/web often creates a new schedule_id when dragging/rescheduling an event
-                match = by_workout_id[wk_id][0]
+                for candidate in by_workout_id[wk_id]:
+                    key = (candidate["schedule_id"], candidate["workout_id"], candidate["date"])
+                    if key not in matched_entries:
+                        match = candidate
+                        break
+                if not match:
+                    match = by_workout_id[wk_id][0]
 
             if match:
+                matched_entries.add((match["schedule_id"], match["workout_id"], match["date"]))
                 new_date = match["date"]
                 new_sched_id = match["schedule_id"] or None
-                if new_date != w["date"] or (new_sched_id and new_sched_id != sched_id):
-                    update_planned_workout_date(
+                new_title = match["title"] or None
+                title_changed = bool(new_title and new_title != w["name"])
+                if new_date != w["date"] or (new_sched_id and new_sched_id != sched_id) or title_changed:
+                    update_synced_workout_from_garmin(
                         w["id"],
                         new_date,
                         garmin_schedule_id=new_sched_id,
-                        keep_existing_schedule_id=False,
+                        name=new_title if title_changed else None,
                     )
                     updated_count += 1
+            else:
+                # If the workout's month was queried without errors and it is gone from Garmin, delete locally
+                try:
+                    parts = w["date"].split("-")
+                    w_ym = (int(parts[0]), int(parts[1]))
+                except Exception:
+                    w_ym = None
+                if w_ym and w_ym in queried_months_ok:
+                    delete_planned_workout(w["id"])
+                    deleted_count += 1
 
-        return updated_count
+        # Import workouts created/scheduled directly on Garmin Connect
+        known_schedule_ids = {str(w.get("garmin_schedule_id") or "") for w in all_planned if w.get("garmin_schedule_id")}
+        known_workout_ids = {str(w.get("garmin_workout_id") or "") for w in all_planned if w.get("garmin_workout_id")}
+
+        for entry in calendar_entries:
+            key = (entry["schedule_id"], entry["workout_id"], entry["date"])
+            if key in matched_entries:
+                continue
+            if entry["schedule_id"] and entry["schedule_id"] in known_schedule_ids:
+                continue
+            if entry["workout_id"] and entry["workout_id"] in known_workout_ids:
+                continue
+            if not entry["workout_id"]:
+                continue
+            if not self._is_running_sport(entry.get("sport_type")):
+                continue
+
+            workout_fields: dict[str, Any] | None = None
+            if hasattr(client, "get_workout_by_id"):
+                try:
+                    raw_wk = client.get_workout_by_id(entry["workout_id"]) or {}
+                    sport_key = ((raw_wk.get("sportType") or {}).get("sportTypeKey") or "").strip()
+                    if not self._is_running_sport(sport_key):
+                        continue
+                    workout_fields = parse_garmin_workout_to_dsl_fields(
+                        raw_wk,
+                        entry["date"],
+                        fallback_title=entry["title"] or "Treino Garmin",
+                    )
+                except Exception as exc:
+                    logger.warning("Falha ao buscar detalhes do treino Garmin %s: %s", entry["workout_id"], exc)
+
+            if workout_fields is None:
+                workout_fields = {
+                    "date": entry["date"],
+                    "name": entry["title"] or "Treino Garmin",
+                    "workout_type": "easy",
+                    "rationale": "Importado do calendário do Garmin Connect.",
+                    "control_summary": "Garmin Connect",
+                    "estimated_duration_min": 30,
+                    "estimated_distance_km": 0.0,
+                    "steps": [],
+                }
+
+            insert_synced_workout(
+                workout_fields,
+                garmin_workout_id=entry["workout_id"],
+                garmin_schedule_id=entry["schedule_id"] or None,
+            )
+            if entry["schedule_id"]:
+                known_schedule_ids.add(entry["schedule_id"])
+            known_workout_ids.add(entry["workout_id"])
+            imported_count += 1
+
+        return {
+            "updated": updated_count,
+            "deleted": deleted_count,
+            "imported": imported_count,
+        }
 
     def _fetch_daily_health(self, client: Garmin, d_str: str) -> dict[str, Any]:
         metrics: dict[str, Any] = {"date": d_str, "raw": {}}
@@ -310,6 +436,17 @@ class GarminService:
                 msg = str(exc)
                 if "404" not in msg and "NotFoundException" not in msg:
                     logger.warning("Falha ao remover treino antigo %s: %s", garmin_workout_id, exc)
+
+    def delete_workout_from_garmin(self, workout_row: dict[str, Any]) -> None:
+        """Unschedule and delete a synced workout from Garmin Connect if connected."""
+        if workout_row.get("status") != "synced" or not self.status()["connected"]:
+            return
+        client = self._require_client()
+        self._cleanup_garmin_workout(
+            client,
+            workout_row.get("garmin_schedule_id"),
+            workout_row.get("garmin_workout_id"),
+        )
 
     def push_and_schedule_workout(self, workout_row: dict[str, Any]) -> dict[str, Any]:
         """Compile a planned workout, replace any old synced workout on that date, upload & schedule."""

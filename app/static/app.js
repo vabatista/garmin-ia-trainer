@@ -232,10 +232,13 @@ async function syncFromGarmin() {
     renderPlannedWorkouts();
     renderActivities();
     lucide.createIcons();
-    const schedMsg = res.summary.schedule_updated
-      ? ` e ${res.summary.schedule_updated} agendamento(s) atualizado(s)`
-      : '';
-    showToast(`Sincronizado: ${res.summary.activities_synced} corridas, ${res.summary.health_days_synced} dias de saúde${schedMsg}.`, 'success');
+    const extras = [];
+    if (res.summary.activities_deleted) extras.push(`${res.summary.activities_deleted} corrida(s) removida(s)`);
+    if (res.summary.schedule_imported) extras.push(`${res.summary.schedule_imported} treino(s) importado(s)`);
+    if (res.summary.schedule_updated) extras.push(`${res.summary.schedule_updated} agendamento(s) atualizado(s)`);
+    if (res.summary.schedule_deleted) extras.push(`${res.summary.schedule_deleted} treino(s) removido(s)`);
+    const extraMsg = extras.length ? `, ${extras.join(', ')}` : '';
+    showToast(`Sincronizado: ${res.summary.activities_synced} corridas, ${res.summary.health_days_synced} dias de saúde${extraMsg}.`, 'success');
   } catch (err) {
     showToast(err.message, 'error');
   } finally {

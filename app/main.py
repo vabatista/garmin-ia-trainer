@@ -225,19 +225,7 @@ def remove_planned_workout(workout_id: int) -> dict[str, Any]:
     if not w:
         raise HTTPException(status_code=404, detail="Treino não encontrado.")
 
-    if w.get("status") == "synced" and garmin_service.status()["connected"]:
-        client = garmin_service._require_client()
-        if w.get("garmin_schedule_id"):
-            try:
-                client.unschedule_workout(w["garmin_schedule_id"])
-            except Exception as exc:
-                logger.warning("Erro ao desagendar no Garmin: %s", exc)
-        if w.get("garmin_workout_id"):
-            try:
-                client.delete_workout(w["garmin_workout_id"])
-            except Exception as exc:
-                logger.warning("Erro ao deletar no Garmin: %s", exc)
-
+    garmin_service.delete_workout_from_garmin(w)
     delete_planned_workout(workout_id)
     return {"planned_workouts": list_planned_workouts()}
 

@@ -177,6 +177,39 @@ def upsert_activities(items: list[dict[str, Any]]) -> int:
     return count
 
 
+def delete_activities_removed_from_garmin(
+    fetched_ids: set[str],
+    oldest_date: str | None,
+    full_history_fetched: bool,
+) -> int:
+    """Remove local activities that were deleted on Garmin within the fetched window."""
+    with get_conn() as conn:
+        if full_history_fetched:
+            if not fetched_ids:
+                cur = conn.execute("DELETE FROM activities")
+                return cur.rowcount
+            placeholders = ",".join("?" for _ in fetched_ids)
+            cur = conn.execute(
+                f"DELETE FROM activities WHERE activity_id NOT IN ({placeholders})",
+                tuple(fetched_ids),
+            )
+            return cur.rowcount
+
+        if not oldest_date:
+            return 0
+
+        if not fetched_ids:
+            cur = conn.execute("DELETE FROM activities WHERE date > ?", (oldest_date,))
+            return cur.rowcount
+
+        placeholders = ",".join("?" for _ in fetched_ids)
+        cur = conn.execute(
+            f"DELETE FROM activities WHERE date > ? AND activity_id NOT IN ({placeholders})",
+            (oldest_date, *fetched_ids),
+        )
+        return cur.rowcount
+
+
 def upsert_health_daily(metrics: dict[str, Any]) -> None:
     with get_conn() as conn:
         conn.execute(
@@ -435,6 +468,70 @@ def update_planned_workout_date(
             conn.execute(
                 "UPDATE planned_workouts SET date = ?, updated_at = ? WHERE id = ?",
                 (new_date, now, workout_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE planned_workouts
+                SET date = ?, garmin_schedule_id = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_date, garmin_schedule_id, now, workout_id),
+            )
+
+
+def insert_synced_workout(
+    workout: dict[str, Any],
+    garmin_workout_id: str,
+    garmin_schedule_id: str | None,
+) -> dict[str, Any]:
+    """Insert a workout imported from Garmin Connect without overwriting local drafts."""
+    now = datetime.utcnow().isoformat()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO planned_workouts (
+                date, name, workout_type, rationale, control_summary,
+                estimated_duration_min, estimated_distance_km, steps_json,
+                status, garmin_workout_id, garmin_schedule_id, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, ?, ?, ?)
+            """,
+            (
+                workout["date"],
+                workout["name"],
+                workout.get("workout_type", "easy"),
+                workout.get("rationale", "Importado do Garmin Connect."),
+                workout.get("control_summary", "Garmin Connect"),
+                int(workout.get("estimated_duration_min", 30)),
+                float(workout.get("estimated_distance_km", 0.0)),
+                json.dumps(workout.get("steps", [])),
+                garmin_workout_id,
+                garmin_schedule_id,
+                now,
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM planned_workouts WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return _hydrate_planned_row(row)
+
+
+def update_synced_workout_from_garmin(
+    workout_id: int,
+    new_date: str,
+    garmin_schedule_id: str | None,
+    name: str | None = None,
+) -> None:
+    """Update date, schedule ID, and optionally name of a synced workout from Garmin."""
+    now = datetime.utcnow().isoformat()
+    with get_conn() as conn:
+        if name:
+            conn.execute(
+                """
+                UPDATE planned_workouts
+                SET date = ?, garmin_schedule_id = ?, name = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_date, garmin_schedule_id, name, now, workout_id),
             )
         else:
             conn.execute(

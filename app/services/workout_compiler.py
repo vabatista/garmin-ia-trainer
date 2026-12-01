@@ -212,3 +212,136 @@ def compile_workout_to_garmin_dict(workout: PlannedWorkoutDSL) -> dict[str, Any]
         ],
     )
     return running_workout.to_dict()
+
+
+_GARMIN_STEP_TYPE_REVERSE = {
+    "warmup": "warmup",
+    "cooldown": "cooldown",
+    "interval": "interval",
+    "recovery": "recovery",
+    "rest": "rest",
+}
+
+
+def mps_to_pace_str(mps: float) -> str:
+    """Convert meters per second (m/s) from Garmin API into 'MM:SS' min/km pace string."""
+    if mps <= 0:
+        return "0:00"
+    total_sec = int(round(1000.0 / mps))
+    mins, secs = divmod(total_sec, 60)
+    return f"{mins}:{secs:02d}"
+
+
+def _parse_garmin_step(raw_step: dict[str, Any]) -> dict[str, Any] | None:
+    """Convert a single Garmin ExecutableStepDTO dict into an ExecutableStepDSL dict."""
+    step_key = ((raw_step.get("stepType") or {}).get("stepTypeKey") or "interval").lower()
+    step_type = _GARMIN_STEP_TYPE_REVERSE.get(step_key, "interval")
+
+    end_cond_key = ((raw_step.get("endCondition") or {}).get("conditionTypeKey") or "lap.button").lower()
+    end_val = raw_step.get("endConditionValue")
+    if end_cond_key == "distance" and end_val is not None:
+        duration = {"type": "distance", "value": float(end_val)}
+    elif end_cond_key == "time" and end_val is not None:
+        duration = {"type": "time", "value": float(end_val)}
+    else:
+        duration = {"type": "lap_button", "value": None}
+
+    target_key = ((raw_step.get("targetType") or {}).get("workoutTargetTypeKey") or "no.target").lower()
+    v1 = raw_step.get("targetValueOne")
+    v2 = raw_step.get("targetValueTwo")
+    zone = raw_step.get("zoneNumber")
+
+    if target_key == "speed.zone" and v1 and v2:
+        # Higher m/s = faster pace (smaller MM:SS)
+        fast_mps = max(float(v1), float(v2))
+        slow_mps = min(float(v1), float(v2))
+        target: dict[str, Any] = {
+            "type": "pace",
+            "min_pace": mps_to_pace_str(fast_mps),
+            "max_pace": mps_to_pace_str(slow_mps),
+        }
+    elif target_key == "heart.rate.zone":
+        if zone is not None:
+            target = {"type": "heart_rate_zone", "zone": max(1, min(5, int(zone)))}
+        elif v1 is not None and v2 is not None:
+            target = {
+                "type": "heart_rate_bpm",
+                "min_value": min(float(v1), float(v2)),
+                "max_value": max(float(v1), float(v2)),
+            }
+        else:
+            target = {"type": "open"}
+    elif target_key == "cadence" and v1 is not None and v2 is not None:
+        target = {
+            "type": "cadence",
+            "min_value": min(float(v1), float(v2)),
+            "max_value": max(float(v1), float(v2)),
+        }
+    else:
+        target = {"type": "open"}
+
+    return {
+        "kind": "step",
+        "step_type": step_type,
+        "duration": duration,
+        "target": target,
+        "notes": raw_step.get("description") or None,
+    }
+
+
+def parse_garmin_workout_to_dsl_fields(
+    garmin_workout: dict[str, Any],
+    date_str: str,
+    fallback_title: str = "Treino Garmin",
+) -> dict[str, Any]:
+    """Convert a Garmin Connect workout JSON payload into planned_workouts fields."""
+    name = str(garmin_workout.get("workoutName") or fallback_title or "Treino Garmin").strip()[:80]
+    description = str(garmin_workout.get("description") or "").strip()
+
+    est_dur_secs = float(garmin_workout.get("estimatedDurationInSecs") or 0)
+    est_dur_min = max(5, min(360, int(round(est_dur_secs / 60.0)))) if est_dur_secs > 0 else 30
+
+    est_dist_m = float(garmin_workout.get("estimatedDistanceInMeters") or 0)
+    est_dist_km = round(est_dist_m / 1000.0, 2) if est_dist_m > 0 else 0.0
+
+    parsed_steps: list[dict[str, Any]] = []
+    segments = garmin_workout.get("workoutSegments") or []
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        for raw_item in seg.get("workoutSteps") or []:
+            if not isinstance(raw_item, dict):
+                continue
+            item_type = raw_item.get("type")
+            step_key = ((raw_item.get("stepType") or {}).get("stepTypeKey") or "").lower()
+            if item_type == "RepeatGroupDTO" or step_key == "repeat":
+                inner = []
+                for sub in raw_item.get("workoutSteps") or []:
+                    if isinstance(sub, dict):
+                        parsed_sub = _parse_garmin_step(sub)
+                        if parsed_sub:
+                            inner.append(parsed_sub)
+                if inner:
+                    iters = int(raw_item.get("numberOfIterations") or raw_item.get("endConditionValue") or 1)
+                    parsed_steps.append(
+                        {
+                            "kind": "repeat",
+                            "iterations": max(1, min(50, iters)),
+                            "steps": inner,
+                        }
+                    )
+            else:
+                parsed_step = _parse_garmin_step(raw_item)
+                if parsed_step:
+                    parsed_steps.append(parsed_step)
+
+    return {
+        "date": date_str,
+        "name": name,
+        "workout_type": "easy",
+        "rationale": description or "Importado do calendário do Garmin Connect.",
+        "control_summary": "Garmin Connect",
+        "estimated_duration_min": est_dur_min,
+        "estimated_distance_km": est_dist_km,
+        "steps": parsed_steps,
+    }
