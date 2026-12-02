@@ -104,6 +104,13 @@ class CoachStructuredResponse(BaseModel):
         default_factory=list,
         description="Lista de treinos estruturados propostos para aprovação e sincronização no Garmin.",
     )
+    cancelled_dates: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Lista de datas (YYYY-MM-DD) cujos treinos planejados devem ser removidos/cancelados "
+            "(ex: quando o atleta pede para cancelar um treino ou mover um treino de um dia para outro)."
+        ),
+    )
 
 
 # ============================================================================

@@ -15,6 +15,7 @@ let plannedViewMode = localStorage.getItem('plannedViewMode') || 'calendar';
 let paceOnlyRunMode = localStorage.getItem('paceOnlyRunMode') === 'true';
 let calendarCursor = new Date();
 let draggedWorkoutId = null;
+let isGarminBusy = false;
 
 // ============================================================================
 // Bootstrap & API Helpers
@@ -216,8 +217,12 @@ async function logoutGarmin() {
 }
 
 async function syncFromGarmin() {
+  if (isGarminBusy) return;
+  isGarminBusy = true;
   const btn = document.getElementById('btn-sync-garmin');
+  const syncAllBtn = document.getElementById('btn-sync-all-workouts');
   btn.disabled = true;
+  if (syncAllBtn) syncAllBtn.disabled = true;
   const origHtml = btn.innerHTML;
   btn.innerHTML = '<span>Sincronizando...</span>';
   try {
@@ -242,7 +247,9 @@ async function syncFromGarmin() {
   } catch (err) {
     showToast(err.message, 'error');
   } finally {
+    isGarminBusy = false;
     btn.disabled = false;
+    if (syncAllBtn) syncAllBtn.disabled = false;
     btn.innerHTML = origHtml;
     lucide.createIcons();
   }
@@ -839,6 +846,16 @@ async function syncSingleWorkout(id) {
 }
 
 async function syncWorkouts(ids) {
+  if (isGarminBusy) return;
+  isGarminBusy = true;
+  const syncAllBtn = document.getElementById('btn-sync-all-workouts');
+  const syncGarminBtn = document.getElementById('btn-sync-garmin');
+  const origAllHtml = syncAllBtn ? syncAllBtn.innerHTML : '';
+  if (syncAllBtn) {
+    syncAllBtn.disabled = true;
+    syncAllBtn.innerHTML = '<span>Enviando para o Garmin...</span>';
+  }
+  if (syncGarminBtn) syncGarminBtn.disabled = true;
   try {
     const res = await api('/api/workouts/sync', {
       method: 'POST',
@@ -854,6 +871,14 @@ async function syncWorkouts(ids) {
     }
   } catch (err) {
     showToast(err.message, 'error');
+  } finally {
+    isGarminBusy = false;
+    if (syncAllBtn) {
+      syncAllBtn.disabled = false;
+      syncAllBtn.innerHTML = origAllHtml;
+    }
+    if (syncGarminBtn) syncGarminBtn.disabled = false;
+    lucide.createIcons();
   }
 }
 

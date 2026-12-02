@@ -96,6 +96,13 @@ def init_db() -> None:
                 value TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS pending_garmin_deletions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                garmin_workout_id TEXT,
+                garmin_schedule_id TEXT,
+                created_at TEXT NOT NULL
+            );
             """
         )
 
@@ -333,14 +340,31 @@ def save_planned_workouts(workouts: list[dict[str, Any]], status: str = "draft")
             ).fetchall()
 
             if existing_rows:
-                # Prefer keeping the first synced row (if any) so its Garmin IDs are cleaned up on next push
+                # Prefer keeping a row that already has Garmin IDs (synced or previously synced draft)
+                # so its Garmin workout/schedule is properly cleaned up on the next push.
                 synced_rows = [r for r in existing_rows if r["status"] == "synced"]
-                target_row = synced_rows[0] if synced_rows else existing_rows[0]
+                garmin_linked_rows = [
+                    r for r in existing_rows
+                    if r["garmin_workout_id"] or r["garmin_schedule_id"]
+                ]
+                if synced_rows:
+                    target_row = synced_rows[0]
+                elif garmin_linked_rows:
+                    target_row = garmin_linked_rows[0]
+                else:
+                    target_row = existing_rows[0]
                 target_id = target_row["id"]
 
-                # Remove any other duplicate rows on this date
+                # Remove any other duplicate rows on this date, queueing their Garmin IDs for cleanup
                 for r in existing_rows:
                     if r["id"] != target_id:
+                        if r["garmin_workout_id"] or r["garmin_schedule_id"]:
+                            _enqueue_garmin_deletion_conn(
+                                conn,
+                                r["garmin_workout_id"],
+                                r["garmin_schedule_id"],
+                                now,
+                            )
                         conn.execute("DELETE FROM planned_workouts WHERE id = ?", (r["id"],))
 
                 conn.execute(
@@ -515,33 +539,117 @@ def insert_synced_workout(
         return _hydrate_planned_row(row)
 
 
+def _enqueue_garmin_deletion_conn(
+    conn: sqlite3.Connection,
+    garmin_workout_id: str | None,
+    garmin_schedule_id: str | None,
+    now: str | None = None,
+) -> None:
+    wk_id = str(garmin_workout_id).strip() if garmin_workout_id else None
+    sched_id = str(garmin_schedule_id).strip() if garmin_schedule_id else None
+    if not wk_id and not sched_id:
+        return
+    existing = conn.execute(
+        """
+        SELECT id FROM pending_garmin_deletions
+        WHERE COALESCE(garmin_workout_id, '') = COALESCE(?, '')
+          AND COALESCE(garmin_schedule_id, '') = COALESCE(?, '')
+        """,
+        (wk_id, sched_id),
+    ).fetchone()
+    if existing:
+        return
+    conn.execute(
+        """
+        INSERT INTO pending_garmin_deletions (garmin_workout_id, garmin_schedule_id, created_at)
+        VALUES (?, ?, ?)
+        """,
+        (wk_id, sched_id, now or datetime.utcnow().isoformat()),
+    )
+
+
+def enqueue_garmin_deletion(
+    garmin_workout_id: str | None,
+    garmin_schedule_id: str | None,
+) -> None:
+    """Queue a Garmin workout/schedule ID pair for cleanup on next Garmin connection/sync."""
+    with get_conn() as conn:
+        _enqueue_garmin_deletion_conn(conn, garmin_workout_id, garmin_schedule_id)
+
+
+def list_pending_garmin_deletions() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, garmin_workout_id, garmin_schedule_id, created_at FROM pending_garmin_deletions ORDER BY id ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def remove_pending_garmin_deletion(deletion_id: int) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM pending_garmin_deletions WHERE id = ?", (deletion_id,))
+
+
+def get_planned_workouts_by_date(date_str: str) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM planned_workouts WHERE date = ? ORDER BY id ASC",
+            (date_str,),
+        ).fetchall()
+        return [_hydrate_planned_row(r) for r in rows]
+
+
+def count_planned_workouts_by_garmin_workout_id(
+    garmin_workout_id: str,
+    exclude_id: int | None = None,
+) -> int:
+    with get_conn() as conn:
+        if exclude_id is not None:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM planned_workouts WHERE garmin_workout_id = ? AND id != ?",
+                (str(garmin_workout_id), exclude_id),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM planned_workouts WHERE garmin_workout_id = ?",
+                (str(garmin_workout_id),),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+
 def update_synced_workout_from_garmin(
     workout_id: int,
     new_date: str,
     garmin_schedule_id: str | None,
     name: str | None = None,
+    steps: list[dict[str, Any]] | None = None,
+    estimated_duration_min: int | None = None,
+    estimated_distance_km: float | None = None,
 ) -> None:
-    """Update date, schedule ID, and optionally name of a synced workout from Garmin."""
+    """Update fields of a synced workout from Garmin Connect without duplicating records."""
     now = datetime.utcnow().isoformat()
+    set_clauses = ["date = ?", "garmin_schedule_id = ?", "updated_at = ?"]
+    params: list[Any] = [new_date, garmin_schedule_id, now]
+
+    if name is not None:
+        set_clauses.append("name = ?")
+        params.append(name)
+    if steps is not None:
+        set_clauses.append("steps_json = ?")
+        params.append(json.dumps(steps))
+    if estimated_duration_min is not None:
+        set_clauses.append("estimated_duration_min = ?")
+        params.append(int(estimated_duration_min))
+    if estimated_distance_km is not None:
+        set_clauses.append("estimated_distance_km = ?")
+        params.append(float(estimated_distance_km))
+
+    params.append(workout_id)
     with get_conn() as conn:
-        if name:
-            conn.execute(
-                """
-                UPDATE planned_workouts
-                SET date = ?, garmin_schedule_id = ?, name = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (new_date, garmin_schedule_id, name, now, workout_id),
-            )
-        else:
-            conn.execute(
-                """
-                UPDATE planned_workouts
-                SET date = ?, garmin_schedule_id = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (new_date, garmin_schedule_id, now, workout_id),
-            )
+        conn.execute(
+            f"UPDATE planned_workouts SET {', '.join(set_clauses)} WHERE id = ?",
+            tuple(params),
+        )
 
 
 def add_chat_message(

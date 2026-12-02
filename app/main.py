@@ -16,6 +16,7 @@ from app.database import (
     delete_setting,
     get_effective_gemini_api_key,
     get_planned_workout,
+    get_planned_workouts_by_date,
     get_profile,
     init_db,
     list_activities,
@@ -162,11 +163,22 @@ def coach_chat(body: ChatRequest) -> dict[str, Any]:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     saved_workouts: list[dict[str, Any]] = []
+    proposed_dates: set[str] = set()
     if coach_resp.proposed_workouts:
+        proposed_dates = {w.date for w in coach_resp.proposed_workouts}
         saved_workouts = save_planned_workouts(
             [w.model_dump() for w in coach_resp.proposed_workouts],
             status="draft",
         )
+
+    cancelled_count = 0
+    for cancel_date in coach_resp.cancelled_dates or []:
+        if not cancel_date or cancel_date in proposed_dates:
+            continue
+        for existing in get_planned_workouts_by_date(cancel_date):
+            garmin_service.delete_workout_from_garmin(existing)
+            delete_planned_workout(existing["id"])
+            cancelled_count += 1
 
     assistant_msg = add_chat_message(
         "assistant",
@@ -179,6 +191,7 @@ def coach_chat(body: ChatRequest) -> dict[str, Any]:
         "user_message": user_msg,
         "assistant_message": assistant_msg,
         "proposed_workouts": saved_workouts,
+        "cancelled_count": cancelled_count,
         "planned_workouts": list_planned_workouts(),
     }
 
@@ -204,8 +217,12 @@ def sync_workouts_to_garmin(body: SyncWorkoutsRequest) -> dict[str, Any]:
     errors = []
     for w in targets:
         try:
-            res = garmin_service.push_and_schedule_workout(w)
-            synced_results.append(res)
+            res = garmin_service.push_and_schedule_workout(
+                w,
+                skip_if_already_synced=(w.get("status") == "draft"),
+            )
+            if not res.get("skipped"):
+                synced_results.append(res)
         except Exception as exc:
             errors.append({"id": w["id"], "name": w["name"], "error": str(exc)})
 
